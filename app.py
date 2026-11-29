@@ -72,6 +72,9 @@ if "edit_history" not in st.session_state:
 if "select_all_rows" not in st.session_state:
     st.session_state.select_all_rows = False
 
+if "delete_msg" not in st.session_state:
+    st.session_state.delete_msg = ""
+
 # --- CSS PERSONNALISÉ STYLE SOC ---
 CSS_STYLE = """
 <style>
@@ -454,8 +457,16 @@ if rows:
         )
         st.plotly_chart(fig_pie, use_container_width=True)
 
+    
+    
+    
     with c_table:
         st.markdown('<div id="history-table-zone"></div>', unsafe_allow_html=True)
+
+        # Notification discrète après suppression réussie
+        if st.session_state.delete_msg:
+            st.toast(st.session_state.delete_msg, icon="✅")
+            st.session_state.delete_msg = ""
 
         # Barre supérieure discrète avec export CSV et icône stylo flottante à droite
         h_left, h_csv, h_right = st.columns([8.5, 1.3, 1])
@@ -479,7 +490,7 @@ if rows:
                 st.session_state.select_all_rows = False
                 st.rerun()
 
-        # MODE ÉDITION : CASES À COCHER + TOUT SÉLECTIONNER + SUPPRESSION
+        # MODE ÉDITION : MÊME TABLEAU BLEU NUIT + CASES À COCHER HARMONISÉES
         if st.session_state.edit_history:
             col_sel_all, col_del_sel = st.columns([2, 2])
             with col_sel_all:
@@ -490,27 +501,65 @@ if rows:
                 )
                 if select_all != st.session_state.select_all_rows:
                     st.session_state.select_all_rows = select_all
+                    for row_id in df_hist["ID"]:
+                        st.session_state[f"del_chk_{row_id}"] = select_all
                     st.rerun()
 
-            df_edit = df_hist[["ID", "Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"]].copy()
-            df_edit.insert(0, "Sélectionner", st.session_state.select_all_rows)
-
-            edited_df = st.data_editor(
-                df_edit,
-                use_container_width=True,
-                height=265,
-                hide_index=True,
-                disabled=["ID", "Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"],
-                column_config={
-                    "ID": None,
-                    "Sélectionner": st.column_config.CheckboxColumn("✓", width="small"),
-                    "Score Risque (%)": st.column_config.NumberColumn(format="%.1f %%"),
-                    "Entropie SLD": st.column_config.NumberColumn(format="%.3f"),
-                },
-                key="history_editor"
+            # En-tête bleu nuit identique au mode lecture
+            st.markdown(
+                """
+                <div style="width:100%; border:1px solid rgba(0,229,255,0.32); border-bottom:none; border-radius:12px 12px 0 0; background:linear-gradient(90deg, #0B2145 0%, #0F2D5C 100%); padding:11px 14px; display:flex; align-items:center; color:#7DD3FC; font-family:sans-serif; font-size:0.88rem; font-weight:700;">
+                    <div style="width:6%; text-align:center;">✓</div>
+                    <div style="width:20%;">Date</div>
+                    <div style="width:36%;">Domaine</div>
+                    <div style="width:13%;">Statut</div>
+                    <div style="width:14%; text-align:right;">Score Risque (%)</div>
+                    <div style="width:11%; text-align:right;">Entropie SLD</div>
+                </div>
+                <style>
+                div[data-testid="stVerticalBlockBorderWrapper"]:has(#edit-rows-container) {
+                    background: rgba(7, 19, 41, 0.85) !important;
+                    border: 1px solid rgba(0, 229, 255, 0.32) !important;
+                    border-top: none !important;
+                    border-radius: 0 0 12px 12px !important;
+                    padding: 6px 12px !important;
+                    backdrop-filter: blur(10px);
+                }
+                </style>
+                """,
+                unsafe_allow_html=True
             )
 
-            selected_ids = edited_df.loc[edited_df["Sélectionner"], "ID"].tolist()
+            selected_ids = []
+            with st.container(height=265, border=True):
+                st.markdown('<div id="edit-rows-container"></div>', unsafe_allow_html=True)
+                for _, r in df_hist.iterrows():
+                    row_id = int(r["ID"])
+                    statut = r["Statut"]
+                    color = "#2DD4BF" if statut == "Légitime" else ("#FBBF24" if statut == "Suspect" else ("#FB7185" if statut == "Malveillant" else "#E2E8F0"))
+
+                    c_chk, c_row = st.columns([0.55, 9.45])
+                    with c_chk:
+                        checked = st.checkbox(
+                            "Sélectionner",
+                            value=st.session_state.get(f"del_chk_{row_id}", st.session_state.select_all_rows),
+                            key=f"del_chk_{row_id}",
+                            label_visibility="collapsed"
+                        )
+                        if checked:
+                            selected_ids.append(row_id)
+                    with c_row:
+                        st.markdown(
+                            f'<div style="display:flex; align-items:center; color:{color}; font-family:sans-serif; font-size:0.88rem; font-weight:600; padding:4px 0; border-bottom:1px solid rgba(0,229,255,0.12);">'
+                            f'<div style="width:21%; white-space:nowrap;">{r["Date"]}</div>'
+                            f'<div style="width:38%; word-break:break-all; padding-right:8px;">{r["Domaine"]}</div>'
+                            f'<div style="width:14%; white-space:nowrap;">{statut}</div>'
+                            f'<div style="width:15%; text-align:right; white-space:nowrap;">{r["Score Risque (%)"]:.1f} %</div>'
+                            f'<div style="width:12%; text-align:right; white-space:nowrap;">{r["Entropie SLD"]:.3f}</div>'
+                            f'</div>',
+                            unsafe_allow_html=True
+                        )
+
             with col_del_sel:
                 if st.button(
                     f"🗑️ Supprimer ({len(selected_ids)})",
@@ -518,9 +567,16 @@ if rows:
                     type="primary",
                     use_container_width=True
                 ):
-                    database.delete_multiple_analyses([int(i) for i in selected_ids])
+                    nb = len(selected_ids)
+                    database.delete_multiple_analyses(selected_ids)
+                    for row_id in selected_ids:
+                        st.session_state.pop(f"del_chk_{row_id}", None)
                     st.session_state.select_all_rows = False
                     st.session_state.edit_history = False
+                    st.session_state.delete_msg = (
+                        f"{nb} analyse supprimée avec succès." if nb == 1
+                        else f"{nb} analyses supprimées avec succès."
+                    )
                     st.rerun()
 
         # MODE LECTURE : TABLEAU HTML BLEU NUIT ÉPURÉ

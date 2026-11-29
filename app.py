@@ -1,69 +1,590 @@
+import base64
+import os
 import streamlit as st
 import pandas as pd
+import numpy as np
 import joblib
-import importlib
-import __main__
+import math
+import re
+import time
+from collections import Counter
 from urllib.parse import urlparse
+import plotly.graph_objects as go
+import plotly.express as px
+from sklearn.base import BaseEstimator, TransformerMixin
+import database
 
-# Chargement propre des modules locaux
-train_mod = importlib.import_module("2_train_models")
-__main__.LexicalFeatureExtractor = train_mod.LexicalFeatureExtractor
-from database import init_db, save_analysis, get_history
+# --- FONCTIONS & CLASSE REQUISES PAR LE MODÈLE SÉRIALISÉ ---
+def shannon_entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    counts = Counter(s)
+    length = len(s)
+    return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
-# 1. Fonction de nettoyage automatique (placée ici, avant l'interface)
-def clean_input_domain(raw_input: str) -> str:
-    val = raw_input.strip().lower()
-    if not val.startswith(("http://", "https://")):
-        val = "http://" + val
-    domain = urlparse(val).netloc.split(":")[0]
-    return domain[4:] if domain.startswith("www.") else domain
+def max_consecutive_consonants(s: str) -> int:
+    consonants = set("bcdfghjklmnpqrstvwxyz")
+    max_c, curr_c = 0, 0
+    for char in s.lower():
+        if char in consonants:
+            curr_c += 1
+            max_c = max(max_c, curr_c)
+        else:
+            curr_c = 0
+    return max_c
 
-st.set_page_config(page_title="DomainShield AI", page_icon="🛡️", layout="wide")
-init_db()
+class LexicalFeatureExtractor(BaseEstimator, TransformerMixin):
+    def fit(self, X, y=None):
+        return self
+
+    def transform(self, X):
+        features = []
+        vowels = set("aeiou")
+        digits = set("0123456789")
+        for domain in X:
+            d = str(domain).lower().strip()
+            parts = d.split(".")
+            sld = parts[-2] if len(parts) >= 2 else parts[0]
+            len_sld = len(sld)
+            features.append([
+                len(d),
+                len_sld,
+                shannon_entropy(sld),
+                max(0, len(parts) - 2),
+                (sum(1 for c in sld if c in digits) / len_sld) if len_sld > 0 else 0.0,
+                (sum(1 for c in sld if c in vowels) / len_sld) if len_sld > 0 else 0.0,
+                d.count("-"),
+                max_consecutive_consonants(sld),
+            ])
+        return np.array(features)
+
+# --- CONFIGURATION DE LA PAGE ---
+st.set_page_config(
+    page_title="DomainShield AI | Threat Intelligence",
+    page_icon="🛡️",
+    layout="wide",
+    initial_sidebar_state="collapsed"
+)
+
+# --- INITIALISATION DES ÉTATS DE SESSION ---
+if "edit_history" not in st.session_state:
+    st.session_state.edit_history = False
+if "select_all_rows" not in st.session_state:
+    st.session_state.select_all_rows = False
+
+# --- CSS PERSONNALISÉ STYLE SOC ---
+CSS_STYLE = """
+<style>
+    /* Masquer les ancres de lien sur tous les titres */
+    [data-testid="stHeaderActionElements"],
+    .stMarkdown h1 a, .stMarkdown h2 a, .stMarkdown h3 a {
+        display: none !important;
+    }
+    .stApp { background-color: #060E1E; color: #F9FAFB; }
+    .soc-header {
+        background: linear-gradient(90deg, #09162E 0%, #0F264D 100%);
+        padding: 1.5rem 2rem;
+        border-radius: 12px;
+        border: 1px solid rgba(0, 229, 255, 0.28);
+        margin-bottom: 1.5rem;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .soc-title { font-size: 1.8rem; font-weight: 800; color: #F9FAFB; margin: 0; }
+    .soc-subtitle { color: #9CA3AF; font-size: 0.95rem; margin-top: 0.2rem; }
+    .status-card {
+        padding: 1.4rem;
+        border-radius: 12px;
+        margin-bottom: 1rem;
+        border-left: 6px solid;
+    }
+    .status-safe { background-color: rgba(16, 185, 129, 0.12); border-color: #10B981; color: #D1FAE5; }
+    .status-suspicious { background-color: rgba(245, 158, 11, 0.12); border-color: #F59E0B; color: #FEF3C7; }
+    .status-malicious { background-color: rgba(239, 68, 68, 0.12); border-color: #EF4444; color: #FEE2E2; }
+    .status-invalid { background-color: rgba(249, 115, 22, 0.15); border-color: #F97316; color: #FFEDD5; }
+    .badge {
+        display: inline-block;
+        padding: 0.25rem 0.75rem;
+        border-radius: 9999px;
+        font-weight: 700;
+        font-size: 0.8rem;
+        letter-spacing: 0.05em;
+        text-transform: uppercase;
+    }
+    .badge-safe { background-color: #10B981; color: #064E3B; }
+    .badge-suspicious { background-color: #F59E0B; color: #451A03; }
+    .badge-malicious { background-color: #EF4444; color: #450A0A; }
+    .badge-invalid { background-color: #F97316; color: #431407; }
+    .metric-box {
+        background-color: #09162E;
+        border: 1px solid rgba(0, 229, 255, 0.28);
+        border-radius: 10px;
+        padding: 1rem;
+        text-align: center;
+    }
+    .metric-label { color: #9CA3AF; font-size: 0.8rem; text-transform: uppercase; }
+    .metric-val { color: #F9FAFB; font-size: 1.4rem; font-weight: 700; margin-top: 0.25rem; }
+    .stProgress > div > div > div > div {
+        background: linear-gradient(90deg, #00E5FF 0%, #10B981 100%);
+    }
+    /* Bouton stylo flottant discret qui apparaît au survol */
+    div[data-testid="stVerticalBlock"]:has(#history-table-zone) button[kind="secondary"] {
+        background: rgba(11, 33, 69, 0.75);
+        border: 1px solid rgba(0, 229, 255, 0.3);
+        border-radius: 8px;
+        padding: 0.2rem 0.55rem;
+        min-height: 2rem;
+        opacity: 0.35;
+        transition: opacity 0.2s ease, transform 0.2s ease, border-color 0.2s ease;
+    }
+    div[data-testid="stVerticalBlock"]:has(#history-table-zone):hover button[kind="secondary"] {
+        opacity: 1;
+        border-color: #00E5FF;
+        transform: scale(1.05);
+    }
+    /* Zone de recherche bleu nuit harmonisée */
+    div[data-testid="stTextInput"] div[data-baseweb="input"],
+    div[data-testid="stTextInput"] div[data-baseweb="base-input"] {
+        background-color: #071329 !important;
+        border: 1px solid rgba(0, 229, 255, 0.4) !important;
+        border-radius: 10px !important;
+        transition: border-color 0.2s ease, box-shadow 0.2s ease;
+    }
+    div[data-testid="stTextInput"] div[data-baseweb="input"]:focus-within {
+        border-color: #00E5FF !important;
+        box-shadow: 0 0 14px rgba(0, 229, 255, 0.35) !important;
+    }
+    div[data-testid="stTextInput"] input {
+        background-color: #071329 !important;
+        color: #F8FAFC !important;
+        -webkit-text-fill-color: #F8FAFC !important;
+    }
+    div[data-testid="stTextInput"] input::placeholder {
+        color: #94A3B8 !important;
+        -webkit-text-fill-color: #94A3B8 !important;
+    }
+    /* Bouton Scanner bleu électrique / cyan */
+    div[data-testid="stFormSubmitButton"] button {
+        background: linear-gradient(135deg, #0284C7 0%, #00E5FF 100%) !important;
+        color: #041024 !important;
+        font-weight: 700 !important;
+        border: none !important;
+        border-radius: 10px !important;
+        box-shadow: 0 4px 15px rgba(0, 229, 255, 0.3);
+        transition: transform 0.15s ease, box-shadow 0.2s ease;
+    }
+    div[data-testid="stFormSubmitButton"] button:hover {
+        transform: translateY(-1px);
+        box-shadow: 0 6px 20px rgba(0, 229, 255, 0.45);
+    }
+</style>
+"""
+st.markdown(CSS_STYLE, unsafe_allow_html=True)
+
+# --- CHARGEMENT DE L'ARRIÈRE-PLAN CYBER ---
+def load_background_base64() -> tuple[str, str]:
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    assets_dir = os.path.join(base_dir, "assets")
+    if not os.path.exists(assets_dir):
+        return "", ""
+    for fname in os.listdir(assets_dir):
+        if fname.lower().endswith((".webp", ".png", ".jpg", ".jpeg")):
+            fpath = os.path.join(assets_dir, fname)
+            if fname.lower().endswith(".webp"):
+                mime = "image/webp"
+            elif fname.lower().endswith(".png"):
+                mime = "image/png"
+            else:
+                mime = "image/jpeg"
+            with open(fpath, "rb") as f:
+                return base64.b64encode(f.read()).decode(), mime
+    return "", ""
+
+bg_base64, bg_mime = load_background_base64()
+
+if bg_base64:
+    st.markdown(
+        f"""
+        <style>
+        .stApp, [data-testid="stAppViewContainer"] {{
+            background-image: linear-gradient(rgba(6, 14, 30, 0.76), rgba(6, 14, 30, 0.84)),
+                              url("data:{bg_mime};base64,{bg_base64}") !important;
+            background-size: cover !important;
+            background-position: center !important;
+            background-repeat: no-repeat !important;
+            background-attachment: fixed !important;
+        }}
+        [data-testid="stHeader"] {{
+            background: rgba(0, 0, 0, 0) !important;
+        }}
+        .soc-header, .metric-box {{
+            background: rgba(9, 22, 46, 0.78) !important;
+            backdrop-filter: blur(10px);
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
+else:
+    st.warning("⚠️ Aucune image trouvée dans le dossier `assets/`. Placez `bg_cyber.webp` dans `domain_shield_app/assets/`.")
+
+# --- INITIALISATION BASE SQLITE & CHARGEMENT MODÈLE ---
+database.init_db()
 
 @st.cache_resource
 def load_model():
     return joblib.load("models/best_domain_detector.pkl")
 
-st.title("🛡️ DomainShield AI — Détection de Domaines Malveillants")
-st.markdown("Analyse lexicale et statistique par apprentissage automatique (DGA, Phishing, Typosquatting).")
+model = load_model()
 
-try:
-    model = load_model()
-except Exception as e:
-    st.error(f"Erreur lors du chargement du modèle : {e}")
-    st.stop()
+# --- VALIDATION & EXTRACTION D'URL / DOMAINE ---
+DOMAIN_REGEX = re.compile(
+    r"^(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}$"
+)
 
-# Zone de test
-col1, col2 = st.columns([2, 1])
-with col1:
-    domain_input = st.text_input("Entrez un nom de domaine (FQDN) ou une URL à analyser :", placeholder="ex: x89qka12z98p.info ou google.com")
-    if st.button("Analyser le domaine", type="primary") and domain_input.strip():
-        # 2. Utilisation de la fonction de nettoyage ici
-        clean_d = clean_input_domain(domain_input)
-        
-        proba = float(model.predict_proba([clean_d])[0][1])
-        sld = clean_d.split(".")[-2] if "." in clean_d else clean_d
-        entropy = train_mod.shannon_entropy(sld)
+def validate_and_extract_domain(url_input: str):
+    raw = url_input.strip().lower()
+    if not raw or " " in raw:
+        return None
+    if "://" in raw and not raw.startswith(("http://", "https://")):
+        return None
+    raw_to_parse = raw if raw.startswith(("http://", "https://")) else "http://" + raw
+    try:
+        parsed = urlparse(raw_to_parse)
+        domain = parsed.hostname or ""
+        if domain.startswith("www."):
+            domain = domain[4:]
+        if not domain or not DOMAIN_REGEX.match(domain):
+            return None
+        return domain
+    except Exception:
+        return None
 
-        if proba >= 0.75:
-            status = "CRITIQUE / MALVEILLANT"
-            st.error(f"🚨 **{status}** (`{clean_d}`) — Score de risque : **{proba*100:.2f}%** (Entropie : {entropy:.2f})")
-        elif proba >= 0.50:
-            status = "SUSPECT"
-            st.warning(f"⚠️ **{status}** (`{clean_d}`) — Score de risque : **{proba*100:.2f}%** (Entropie : {entropy:.2f})")
+# --- GRAPHIQUES ---
+def create_risk_gauge(risk_score: float):
+    bar_color = "#10B981" if risk_score < 35 else ("#F59E0B" if risk_score < 70 else "#EF4444")
+    fig = go.Figure(go.Indicator(
+        mode="gauge+number",
+        value=risk_score,
+        number={'suffix': "%", 'font': {'size': 36, 'color': '#F9FAFB'}},
+        title={'text': "Score de Risque IA", 'font': {'size': 15, 'color': '#9CA3AF'}},
+        gauge={
+            'axis': {'range': [0, 100], 'tickwidth': 1, 'tickcolor': "#4B5563"},
+            'bar': {'color': bar_color},
+            'bgcolor': "#1F2937",
+            'borderwidth': 0,
+            'steps': [
+                {'range': [0, 35], 'color': 'rgba(16, 185, 129, 0.15)'},
+                {'range': [35, 70], 'color': 'rgba(245, 158, 11, 0.15)'},
+                {'range': [70, 100], 'color': 'rgba(239, 68, 68, 0.15)'}
+            ],
+        }
+    ))
+    fig.update_layout(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)", height=240, margin=dict(l=20, r=20, t=40, b=10))
+    return fig
+
+def create_features_radar(feats: np.ndarray):
+    categories = ['Entropie SLD (x20)', 'Longueur (x2)', 'Ratio Chiffres (%)', 'Consonnes Max (x10)', 'Sous-domaines (x25)']
+    values = [
+        min(feats[2] * 20, 100),
+        min(feats[0] * 2, 100),
+        min(feats[4] * 100, 100),
+        min(feats[7] * 10, 100),
+        min(feats[3] * 25, 100)
+    ]
+    fig = go.Figure(data=go.Scatterpolar(
+        r=values, theta=categories, fill='toself',
+        line_color='#00E5FF', fillcolor='rgba(0, 229, 255, 0.2)'
+    ))
+    fig.update_layout(
+        polar=dict(
+            bgcolor="#111827",
+            radialaxis=dict(visible=True, range=[0, 100], gridcolor="#374151", tickfont=dict(color="#9CA3AF", size=9)),
+            angularaxis=dict(gridcolor="#374151", tickfont=dict(color="#E5E7EB", size=11))
+        ),
+        paper_bgcolor="rgba(0,0,0,0)", showlegend=False, height=260,
+        margin=dict(l=40, r=40, t=30, b=20),
+        title={'text': "Empreinte Lexicale du Domaine", 'font': {'size': 14, 'color': '#9CA3AF'}, 'x': 0.5}
+    )
+    return fig
+
+# --- EN-TÊTE ---
+st.markdown(
+    '<div class="soc-header">'
+    '<div><div class="soc-title">🛡️ DomainShield AI</div>'
+    '<div class="soc-subtitle">Analyse lexicale prédictive & détection de domaines malveillants (DGA / Phishing)</div></div>'
+    '<div><span class="badge" style="background-color:#071329; color:#00E5FF; border:1px solid #00E5FF;">Moteur XGBoost Actif</span></div>'
+    '</div>',
+    unsafe_allow_html=True
+)
+
+# --- BARRE DE RECHERCHE (TOUCHE ENTRÉE + CLIC) ---
+with st.form(key="scan_form", border=False):
+    col_input, col_btn = st.columns([5, 1])
+    with col_input:
+        user_url = st.text_input(
+            "Cible à analyser",
+            placeholder="Entrez un domaine ou une URL (ex: paypa1-verify-account.com ou univ-tunis.tn)...",
+            label_visibility="collapsed"
+        )
+    with col_btn:
+        analyze_clicked = st.form_submit_button("🔍 Scanner", use_container_width=True, type="primary")
+
+# --- EXÉCUTION DE L'ANALYSE ---
+if analyze_clicked:
+    domain = validate_and_extract_domain(user_url)
+
+    if domain is None:
+        st.markdown(
+            f'<div class="status-card status-invalid">'
+            f'<div style="display:flex; justify-content:space-between; align-items:center;">'
+            f'<span style="font-size:1.2rem; font-weight:700;">⚠️ URL ou nom de domaine invalide</span>'
+            f'<span class="badge badge-invalid">ERREUR DE SYNTAXE</span></div>'
+            f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">'
+            f'Veuillez vérifier l\'URL saisie (<code>{user_url.strip() or "champ vide"}</code>). '
+            f'Assurez-vous d\'entrer un format valide avec une extension reconnue (ex. <b>exemple.com</b> ou <b>https://site.tn</b>).'
+            f'</p></div>',
+            unsafe_allow_html=True
+        )
+    else:
+        progress_placeholder = st.empty()
+        with progress_placeholder.container():
+            progress_bar = st.progress(0, text="⏳ Initialisation du pipeline d'analyse...")
+            time.sleep(0.25)
+
+            progress_bar.progress(30, text="🔎 Extraction des descripteurs lexicaux & calcul de l'entropie de Shannon...")
+            extractor = LexicalFeatureExtractor()
+            feats = extractor.transform([domain])[0]
+            entropy_val = float(feats[2])
+            time.sleep(0.25)
+
+            progress_bar.progress(70, text="🧠 Vectorisation n-grammes TF-IDF & inférence du modèle XGBoost...")
+            proba_malicious = float(model.predict_proba([domain])[0][1]) * 100
+            time.sleep(0.25)
+
+            if proba_malicious < 35:
+                status_label, css_class, badge_class, icon, db_status = (
+                    "LÉGITIME / SÛR", "status-safe", "badge-safe", "✅", "Légitime"
+                )
+                advice = "Aucune anomalie lexicale majeure détectée. Structure conforme à un domaine standard."
+            elif proba_malicious < 70:
+                status_label, css_class, badge_class, icon, db_status = (
+                    "SUSPECT (À VÉRIFIER)", "status-suspicious", "badge-suspicious", "⚠️", "Suspect"
+                )
+                advice = "Certains motifs (tirets, longueur ou entropie) présentent un risque modéré de phishing ou typosquatting."
+            else:
+                status_label, css_class, badge_class, icon, db_status = (
+                    "MALVEILLANT / CRITIQUE", "status-malicious", "badge-malicious", "🚨", "Malveillant"
+                )
+                advice = "Forte probabilité de domaine généré par algorithme (DGA) ou campagne de phishing active. Blocage recommandé."
+
+            progress_bar.progress(95, text="💾 Journalisation de l'audit dans la base SQLite...")
+            database.save_analysis(domain, proba_malicious, db_status, entropy_val)
+            time.sleep(0.15)
+
+            progress_bar.progress(100, text="✅ Analyse terminée !")
+            time.sleep(0.2)
+
+        progress_placeholder.empty()
+
+        st.markdown(
+            f'<div class="status-card {css_class}">'
+            f'<div style="display:flex; justify-content:space-between; align-items:center;">'
+            f'<span style="font-size:1.3rem; font-weight:700;">{icon} {domain}</span>'
+            f'<span class="badge {badge_class}">{status_label}</span></div>'
+            f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">{advice}</p></div>',
+            unsafe_allow_html=True
+        )
+
+        col_g1, col_g2 = st.columns(2)
+        with col_g1:
+            st.plotly_chart(create_risk_gauge(round(proba_malicious, 1)), use_container_width=True)
+        with col_g2:
+            st.plotly_chart(create_features_radar(feats), use_container_width=True)
+
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Entropie SLD</div><div class="metric-val">{round(entropy_val, 3)}</div></div>', unsafe_allow_html=True)
+        with m2:
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Longueur Totale</div><div class="metric-val">{int(feats[0])} car.</div></div>', unsafe_allow_html=True)
+        with m3:
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Ratio Chiffres</div><div class="metric-val">{round(feats[4]*100, 1)}%</div></div>', unsafe_allow_html=True)
+        with m4:
+            st.markdown(f'<div class="metric-box"><div class="metric-label">Consonnes Max</div><div class="metric-val">{int(feats[7])}</div></div>', unsafe_allow_html=True)
+
+# --- SECTION HISTORIQUE, DIAGRAMME & ÉDITION ---
+st.markdown("---")
+st.subheader("📊 Tableau de Bord & Historique des Scans", anchor=False)
+
+rows = database.get_history(limit=50)
+if rows:
+    df_hist = pd.DataFrame(rows, columns=["ID", "Domaine", "Score Risque (%)", "Statut", "Entropie SLD", "Date"])
+
+    def normalize_status(val):
+        s = str(val).upper()
+        if "LÉGITIME" in s or "SÛR" in s:
+            return "Légitime"
+        elif "SUSPECT" in s:
+            return "Suspect"
+        elif "MALVEILLANT" in s or "CRITIQUE" in s:
+            return "Malveillant"
+        return val
+
+    df_hist["Statut"] = df_hist["Statut"].apply(normalize_status)
+
+    c_chart, c_table = st.columns([1, 2])
+
+    with c_chart:
+        counts = df_hist["Statut"].value_counts().reset_index()
+        counts.columns = ["Statut", "Nombre"]
+        color_map = {
+            "Légitime": "#10B981",
+            "Suspect": "#F59E0B",
+            "Malveillant": "#EF4444"
+        }
+        fig_pie = px.pie(
+            counts, names="Statut", values="Nombre", hole=0.55,
+            color="Statut", color_discrete_map=color_map,
+            title="Répartition des Menaces Détectées"
+        )
+        fig_pie.update_layout(
+            paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+            font=dict(color="#F9FAFB"), height=300, margin=dict(l=10, r=10, t=40, b=10)
+        )
+        st.plotly_chart(fig_pie, use_container_width=True)
+
+    with c_table:
+        st.markdown('<div id="history-table-zone"></div>', unsafe_allow_html=True)
+
+        # Barre supérieure discrète avec export CSV et icône stylo flottante à droite
+        h_left, h_csv, h_right = st.columns([8.5, 1.3, 1])
+        with h_left:
+            st.caption("Journal des analyses récentes")
+        with h_csv:
+            if not st.session_state.edit_history:
+                df_export = df_hist[["Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"]]
+                st.download_button(
+                    label="⬇️ CSV",
+                    data=df_export.to_csv(index=False).encode("utf-8"),
+                    file_name="domainshield_historique.csv",
+                    mime="text/csv",
+                    use_container_width=True
+                )
+        with h_right:
+            icon_btn = "✖️" if st.session_state.edit_history else "✏️"
+            tip_btn = "Quitter le mode sélection" if st.session_state.edit_history else "Sélectionner / Supprimer des lignes"
+            if st.button(icon_btn, key="toggle_edit_btn", help=tip_btn):
+                st.session_state.edit_history = not st.session_state.edit_history
+                st.session_state.select_all_rows = False
+                st.rerun()
+
+        # MODE ÉDITION : CASES À COCHER + TOUT SÉLECTIONNER + SUPPRESSION
+        if st.session_state.edit_history:
+            col_sel_all, col_del_sel = st.columns([2, 2])
+            with col_sel_all:
+                select_all = st.checkbox(
+                    "Tout sélectionner",
+                    value=st.session_state.select_all_rows,
+                    key="chk_select_all"
+                )
+                if select_all != st.session_state.select_all_rows:
+                    st.session_state.select_all_rows = select_all
+                    st.rerun()
+
+            df_edit = df_hist[["ID", "Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"]].copy()
+            df_edit.insert(0, "Sélectionner", st.session_state.select_all_rows)
+
+            edited_df = st.data_editor(
+                df_edit,
+                use_container_width=True,
+                height=265,
+                hide_index=True,
+                disabled=["ID", "Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"],
+                column_config={
+                    "ID": None,
+                    "Sélectionner": st.column_config.CheckboxColumn("✓", width="small"),
+                    "Score Risque (%)": st.column_config.NumberColumn(format="%.1f %%"),
+                    "Entropie SLD": st.column_config.NumberColumn(format="%.3f"),
+                },
+                key="history_editor"
+            )
+
+            selected_ids = edited_df.loc[edited_df["Sélectionner"], "ID"].tolist()
+            with col_del_sel:
+                if st.button(
+                    f"🗑️ Supprimer ({len(selected_ids)})",
+                    disabled=(len(selected_ids) == 0),
+                    type="primary",
+                    use_container_width=True
+                ):
+                    database.delete_multiple_analyses([int(i) for i in selected_ids])
+                    st.session_state.select_all_rows = False
+                    st.session_state.edit_history = False
+                    st.rerun()
+
+        # MODE LECTURE : TABLEAU HTML BLEU NUIT ÉPURÉ
         else:
-            status = "LÉGITIME / SÛR"
-            st.success(f"✅ **{status}** (`{clean_d}`) — Score de risque : **{proba*100:.2f}%** (Entropie : {entropy:.2f})")
+            df_display = df_hist[["Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"]].copy()
 
-        save_analysis(clean_d, proba * 100, status, entropy)
+            rows_html = []
+            for _, r in df_display.iterrows():
+                statut = r["Statut"]
+                color = "#2DD4BF" if statut == "Légitime" else ("#FBBF24" if statut == "Suspect" else ("#FB7185" if statut == "Malveillant" else "#E2E8F0"))
 
-# Historique depuis SQLite
-st.divider()
-st.subheader("📊 Historique des analyses (Base de données SQLite)")
-history = get_history(50)
-if history:
-    df_hist = pd.DataFrame(history, columns=["ID", "Domaine", "Score Risque (%)", "Statut", "Entropie", "Date"])
-    st.dataframe(df_hist, use_container_width=True, hide_index=True)
+                rows_html.append(
+                    f'<tr style="color:{color}; font-weight:600;">'
+                    f'<td>{r["Date"]}</td>'
+                    f'<td>{r["Domaine"]}</td>'
+                    f'<td>{statut}</td>'
+                    f'<td style="text-align:right;">{r["Score Risque (%)"]:.1f} %</td>'
+                    f'<td style="text-align:right;">{r["Entropie SLD"]:.3f}</td>'
+                    f'</tr>'
+                )
+
+            table_html = f"""
+            <div style="width:100%; max-height:300px; overflow-y:auto; border:1px solid rgba(0,229,255,0.32); border-radius:12px; background:rgba(7,19,41,0.82); backdrop-filter:blur(10px); box-shadow:0 4px 20px rgba(0,229,255,0.08);">
+                <table class="cyber-history-table" style="width:100%; border-collapse:collapse; font-family:sans-serif; font-size:0.88rem; margin:0;">
+                    <thead>
+                        <tr style="background:linear-gradient(90deg, #0B2145 0%, #0F2D5C 100%); color:#7DD3FC; text-align:left; position:sticky; top:0; z-index:2;">
+                            <th style="width:19%; padding:12px 14px; border-bottom:1px solid rgba(0,229,255,0.35); white-space:nowrap;">Date</th>
+                            <th style="width:39%; padding:12px 14px; border-bottom:1px solid rgba(0,229,255,0.35);">Domaine</th>
+                            <th style="width:14%; padding:12px 14px; border-bottom:1px solid rgba(0,229,255,0.35); white-space:nowrap;">Statut</th>
+                            <th style="width:15%; padding:12px 14px; border-bottom:1px solid rgba(0,229,255,0.35); text-align:right; white-space:nowrap;">Score Risque (%)</th>
+                            <th style="width:13%; padding:12px 14px; border-bottom:1px solid rgba(0,229,255,0.35); text-align:right; white-space:nowrap;">Entropie SLD</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {''.join(rows_html)}
+                    </tbody>
+                </table>
+            </div>
+            <style>
+                .cyber-history-table tbody tr td {{
+                    padding: 10px 14px;
+                    border-bottom: 1px solid rgba(0, 229, 255, 0.12);
+                    white-space: nowrap;
+                }}
+                .cyber-history-table tbody tr td:nth-child(2) {{
+                    white-space: normal;
+                    word-break: break-all;
+                }}
+                .cyber-history-table tbody tr:hover {{
+                    background-color: rgba(0, 229, 255, 0.08);
+                }}
+                div[data-testid="stDownloadButton"] button {{
+                    background-color: #0B2145 !important;
+                    color: #7DD3FC !important;
+                    border: 1px solid rgba(0, 229, 255, 0.35) !important;
+                    border-radius: 8px !important;
+                    padding: 0.2rem 0.5rem !important;
+                    min-height: 2rem !important;
+                }}
+                div[data-testid="stDownloadButton"] button:hover {{
+                    border-color: #00E5FF !important;
+                }}
+            </style>
+            """
+            st.markdown(table_html, unsafe_allow_html=True)
 else:
-    st.info("Aucune analyse enregistrée pour le moment.")
+    st.info("Aucune analyse enregistrée pour le moment. Lancez un premier scan ci-dessus.")

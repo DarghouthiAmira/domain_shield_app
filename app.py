@@ -1,3 +1,4 @@
+from threat_intel import check_threat_intelligence
 import base64
 import os
 import streamlit as st
@@ -71,7 +72,6 @@ if "edit_history" not in st.session_state:
     st.session_state.edit_history = False
 if "select_all_rows" not in st.session_state:
     st.session_state.select_all_rows = False
-
 if "delete_msg" not in st.session_state:
     st.session_state.delete_msg = ""
 
@@ -356,31 +356,56 @@ if analyze_clicked:
             progress_bar = st.progress(0, text="⏳ Initialisation du pipeline d'analyse...")
             time.sleep(0.25)
 
-            progress_bar.progress(30, text="🔎 Extraction des descripteurs lexicaux & calcul de l'entropie de Shannon...")
+            # --- ÉTAPE 1 : VÉRIFICATION THREAT INTELLIGENCE (URLhaus, Phishark, TweetFeed) ---
+            progress_bar.progress(15, text="🛡️ Vérification des bases de signalement (URLhaus, Phishark, TweetFeed)...")
+            ti_result = check_threat_intelligence(domain)
+
+            # --- ÉTAPE 2 : EXTRACTION LEXICALE (calculée dans tous les cas pour alimenter le graphique radar) ---
+            progress_bar.progress(45, text="🔍 Extraction des descripteurs lexicaux & calcul de l'entropie de Shannon...")
             extractor = LexicalFeatureExtractor()
             feats = extractor.transform([domain])[0]
             entropy_val = float(feats[2])
-            time.sleep(0.25)
+            time.sleep(0.20)
 
-            progress_bar.progress(70, text="🧠 Vectorisation n-grammes TF-IDF & inférence du modèle XGBoost...")
-            proba_malicious = float(model.predict_proba([domain])[0][1]) * 100
-            time.sleep(0.25)
+            if ti_result["is_reported"]:
+                # Le domaine est déjà signalé / réclamé dans une base Threat Intelligence
+                progress_bar.progress(85, text=f"🚨 Alerte Threat Intelligence : domaine répertorié sur {ti_result['source']} !")
+                time.sleep(0.30)
 
-            if proba_malicious < 35:
+                proba_malicious = 100.0
                 status_label, css_class, badge_class, icon, db_status = (
-                    "LÉGITIME / SÛR", "status-safe", "badge-safe", "✅", "Légitime"
+                    f"MALVEILLANT (SIGNALÉ : {ti_result['source'].upper()})",
+                    "status-malicious",
+                    "badge-malicious",
+                    "🚨",
+                    "Malveillant",
                 )
-                advice = "Aucune anomalie lexicale majeure détectée. Structure conforme à un domaine standard."
-            elif proba_malicious < 70:
-                status_label, css_class, badge_class, icon, db_status = (
-                    "SUSPECT (À VÉRIFIER)", "status-suspicious", "badge-suspicious", "⚠️", "Suspect"
+                advice = (
+                    f"Alerte confirmée par renseignement sur les menaces ({ti_result['source']}) : "
+                    f"{ti_result['details']} Blocage immédiat recommandé."
                 )
-                advice = "Certains motifs (tirets, longueur ou entropie) présentent un risque modéré de phishing ou typosquatting."
+
             else:
-                status_label, css_class, badge_class, icon, db_status = (
-                    "MALVEILLANT / CRITIQUE", "status-malicious", "badge-malicious", "🚨", "Malveillant"
-                )
-                advice = "Forte probabilité de domaine généré par algorithme (DGA) ou campagne de phishing active. Blocage recommandé."
+                # Aucun signalement connu -> Inférence prédictive par le modèle XGBoost
+                progress_bar.progress(75, text="🧠 Vectorisation n-grammes TF-IDF & inférence du modèle XGBoost...")
+                proba_malicious = float(model.predict_proba([domain])[0][1]) * 100
+                time.sleep(0.25)
+
+                if proba_malicious < 35:
+                    status_label, css_class, badge_class, icon, db_status = (
+                        "LÉGITIME / SÛR", "status-safe", "badge-safe", "✅", "Légitime"
+                    )
+                    advice = "Aucune anomalie lexicale majeure détectée et aucun signalement OSINT connu. Structure conforme à un domaine standard."
+                elif proba_malicious < 70:
+                    status_label, css_class, badge_class, icon, db_status = (
+                        "SUSPECT (À VÉRIFIER)", "status-suspicious", "badge-suspicious", "⚠️", "Suspect"
+                    )
+                    advice = "Domaine absent des listes noires connues, mais présentant des caractéristiques lexicales atypiques. Vérification manuelle recommandée."
+                else:
+                    status_label, css_class, badge_class, icon, db_status = (
+                        "MALVEILLANT / CRITIQUE", "status-malicious", "badge-malicious", "🚨", "Malveillant"
+                    )
+                    advice = "Forte probabilité de domaine malveillant détectée par analyse lexicale IA (menace potentielle Zero-Day). Blocage recommandé."
 
             progress_bar.progress(95, text="💾 Journalisation de l'audit dans la base SQLite...")
             database.save_analysis(domain, proba_malicious, db_status, entropy_val)
@@ -457,9 +482,6 @@ if rows:
         )
         st.plotly_chart(fig_pie, use_container_width=True)
 
-    
-    
-    
     with c_table:
         st.markdown('<div id="history-table-zone"></div>', unsafe_allow_html=True)
 

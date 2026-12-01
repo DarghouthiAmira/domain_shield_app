@@ -1,4 +1,5 @@
 from threat_intel import check_threat_intelligence
+from xai_explainer import explain_prediction
 import base64
 import os
 import streamlit as st
@@ -78,7 +79,6 @@ if "delete_msg" not in st.session_state:
 # --- CSS PERSONNALISÉ STYLE SOC ---
 CSS_STYLE = """
 <style>
-    /* Masquer les ancres de lien sur tous les titres */
     [data-testid="stHeaderActionElements"],
     .stMarkdown h1 a, .stMarkdown h2 a, .stMarkdown h3 a {
         display: none !important;
@@ -131,7 +131,6 @@ CSS_STYLE = """
     .stProgress > div > div > div > div {
         background: linear-gradient(90deg, #00E5FF 0%, #10B981 100%);
     }
-    /* Bouton stylo flottant discret qui apparaît au survol */
     div[data-testid="stVerticalBlock"]:has(#history-table-zone) button[kind="secondary"] {
         background: rgba(11, 33, 69, 0.75);
         border: 1px solid rgba(0, 229, 255, 0.3);
@@ -146,7 +145,6 @@ CSS_STYLE = """
         border-color: #00E5FF;
         transform: scale(1.05);
     }
-    /* Zone de recherche bleu nuit harmonisée */
     div[data-testid="stTextInput"] div[data-baseweb="input"],
     div[data-testid="stTextInput"] div[data-baseweb="base-input"] {
         background-color: #071329 !important;
@@ -167,7 +165,6 @@ CSS_STYLE = """
         color: #94A3B8 !important;
         -webkit-text-fill-color: #94A3B8 !important;
     }
-    /* Bouton Scanner bleu électrique / cyan */
     div[data-testid="stFormSubmitButton"] button {
         background: linear-gradient(135deg, #0284C7 0%, #00E5FF 100%) !important;
         color: #041024 !important;
@@ -180,6 +177,18 @@ CSS_STYLE = """
     div[data-testid="stFormSubmitButton"] button:hover {
         transform: translateY(-1px);
         box-shadow: 0 6px 20px rgba(0, 229, 255, 0.45);
+    }
+    button[data-baseweb="tab"] {
+        background-color: rgba(9, 22, 46, 0.7) !important;
+        color: #94A3B8 !important;
+        border-radius: 8px 8px 0 0 !important;
+        font-weight: 700 !important;
+        padding: 0.6rem 1.2rem !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"] {
+        color: #00E5FF !important;
+        border-bottom: 2px solid #00E5FF !important;
+        background-color: rgba(15, 38, 77, 0.85) !important;
     }
 </style>
 """
@@ -322,124 +331,348 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-# --- BARRE DE RECHERCHE (TOUCHE ENTRÉE + CLIC) ---
-with st.form(key="scan_form", border=False):
-    col_input, col_btn = st.columns([5, 1])
-    with col_input:
-        user_url = st.text_input(
-            "Cible à analyser",
-            placeholder="Entrez un domaine ou une URL (ex: paypa1-verify-account.com ou univ-tunis.tn)...",
-            label_visibility="collapsed"
-        )
-    with col_btn:
-        analyze_clicked = st.form_submit_button("🔍 Scanner", use_container_width=True, type="primary")
+# --- ONGLETS D'ANALYSE (UNITAIRE & PAR LOT) ---
+tab_single, tab_batch = st.tabs(["🔍 Analyse Unitaire", "📂 Analyse par Lot (Batch CSV / TXT)"])
 
-# --- EXÉCUTION DE L'ANALYSE ---
-if analyze_clicked:
-    domain = validate_and_extract_domain(user_url)
+# ==============================================================================
+# ONGLET 1 : ANALYSE UNITAIRE
+# ==============================================================================
+with tab_single:
+    with st.form(key="scan_form", border=False):
+        col_input, col_btn = st.columns([5, 1])
+        with col_input:
+            user_url = st.text_input(
+                "Cible à analyser",
+                placeholder="Entrez un domaine ou une URL (ex: paypa1-verify-account.com ou univ-tunis.tn)...",
+                label_visibility="collapsed"
+            )
+        with col_btn:
+            analyze_clicked = st.form_submit_button("🔍 Scanner", use_container_width=True, type="primary")
 
-    if domain is None:
-        st.markdown(
-            f'<div class="status-card status-invalid">'
-            f'<div style="display:flex; justify-content:space-between; align-items:center;">'
-            f'<span style="font-size:1.2rem; font-weight:700;">⚠️ URL ou nom de domaine invalide</span>'
-            f'<span class="badge badge-invalid">ERREUR DE SYNTAXE</span></div>'
-            f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">'
-            f'Veuillez vérifier l\'URL saisie (<code>{user_url.strip() or "champ vide"}</code>). '
-            f'Assurez-vous d\'entrer un format valide avec une extension reconnue (ex. <b>exemple.com</b> ou <b>https://site.tn</b>).'
-            f'</p></div>',
-            unsafe_allow_html=True
-        )
-    else:
-        progress_placeholder = st.empty()
-        with progress_placeholder.container():
-            progress_bar = st.progress(0, text="⏳ Initialisation du pipeline d'analyse...")
-            time.sleep(0.25)
+    if analyze_clicked:
+        domain = validate_and_extract_domain(user_url)
 
-            # --- ÉTAPE 1 : VÉRIFICATION THREAT INTELLIGENCE (URLhaus, Phishark, TweetFeed) ---
-            progress_bar.progress(15, text="🛡️ Vérification des bases de signalement (URLhaus, Phishark, TweetFeed)...")
-            ti_result = check_threat_intelligence(domain)
+        if domain is None:
+            st.markdown(
+                f'<div class="status-card status-invalid">'
+                f'<div style="display:flex; justify-content:space-between; align-items:center;">'
+                f'<span style="font-size:1.2rem; font-weight:700;">⚠️ URL ou nom de domaine invalide</span>'
+                f'<span class="badge badge-invalid">ERREUR DE SYNTAXE</span></div>'
+                f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">'
+                f'Veuillez vérifier l\'URL saisie (<code>{user_url.strip() or "champ vide"}</code>). '
+                f'Assurez-vous d\'entrer un format valide avec une extension reconnue (ex. <b>exemple.com</b> ou <b>https://site.tn</b>).'
+                f'</p></div>',
+                unsafe_allow_html=True
+            )
+        else:
+            progress_placeholder = st.empty()
+            with progress_placeholder.container():
+                col_prog, col_stop = st.columns([5, 1])
+                with col_prog:
+                    progress_bar = st.progress(0, text="⏳ Initialisation du pipeline d'analyse...")
+                with col_stop:
+                    if st.button("⏹️ Arrêter", key="stop_single_btn", use_container_width=True):
+                        st.stop()
 
-            # --- ÉTAPE 2 : EXTRACTION LEXICALE (calculée dans tous les cas pour alimenter le graphique radar) ---
-            progress_bar.progress(45, text="🔍 Extraction des descripteurs lexicaux & calcul de l'entropie de Shannon...")
-            extractor = LexicalFeatureExtractor()
-            feats = extractor.transform([domain])[0]
-            entropy_val = float(feats[2])
-            time.sleep(0.20)
-
-            if ti_result["is_reported"]:
-                # Le domaine est déjà signalé / réclamé dans une base Threat Intelligence
-                progress_bar.progress(85, text=f"🚨 Alerte Threat Intelligence : domaine répertorié sur {ti_result['source']} !")
-                time.sleep(0.30)
-
-                proba_malicious = 100.0
-                status_label, css_class, badge_class, icon, db_status = (
-                    f"MALVEILLANT (SIGNALÉ : {ti_result['source'].upper()})",
-                    "status-malicious",
-                    "badge-malicious",
-                    "🚨",
-                    "Malveillant",
-                )
-                advice = (
-                    f"Alerte confirmée par renseignement sur les menaces ({ti_result['source']}) : "
-                    f"{ti_result['details']} Blocage immédiat recommandé."
-                )
-
-            else:
-                # Aucun signalement connu -> Inférence prédictive par le modèle XGBoost
-                progress_bar.progress(75, text="🧠 Vectorisation n-grammes TF-IDF & inférence du modèle XGBoost...")
-                proba_malicious = float(model.predict_proba([domain])[0][1]) * 100
                 time.sleep(0.25)
 
-                if proba_malicious < 35:
+                progress_bar.progress(15, text="🛡️ Vérification des bases de signalement (URLhaus, Phishark, TweetFeed)...")
+                ti_result = check_threat_intelligence(domain)
+
+                progress_bar.progress(45, text="🔍 Extraction des descripteurs lexicaux & calcul de l'entropie de Shannon...")
+                extractor = LexicalFeatureExtractor()
+                feats = extractor.transform([domain])[0]
+                entropy_val = float(feats[2])
+                time.sleep(0.20)
+
+                if ti_result["is_reported"]:
+                    progress_bar.progress(85, text=f"🚨 Alerte Threat Intelligence : domaine répertorié sur {ti_result['source']} !")
+                    time.sleep(0.30)
+
+                    proba_malicious = 100.0
                     status_label, css_class, badge_class, icon, db_status = (
-                        "LÉGITIME / SÛR", "status-safe", "badge-safe", "✅", "Légitime"
+                        f"MALVEILLANT (SIGNALÉ : {ti_result['source'].upper()})",
+                        "status-malicious",
+                        "badge-malicious",
+                        "🚨",
+                        "Malveillant",
                     )
-                    advice = "Aucune anomalie lexicale majeure détectée et aucun signalement OSINT connu. Structure conforme à un domaine standard."
-                elif proba_malicious < 70:
-                    status_label, css_class, badge_class, icon, db_status = (
-                        "SUSPECT (À VÉRIFIER)", "status-suspicious", "badge-suspicious", "⚠️", "Suspect"
+                    advice = (
+                        f"Alerte confirmée par renseignement sur les menaces ({ti_result['source']}) : "
+                        f"{ti_result['details']} Blocage immédiat recommandé."
                     )
-                    advice = "Domaine absent des listes noires connues, mais présentant des caractéristiques lexicales atypiques. Vérification manuelle recommandée."
                 else:
-                    status_label, css_class, badge_class, icon, db_status = (
-                        "MALVEILLANT / CRITIQUE", "status-malicious", "badge-malicious", "🚨", "Malveillant"
-                    )
-                    advice = "Forte probabilité de domaine malveillant détectée par analyse lexicale IA (menace potentielle Zero-Day). Blocage recommandé."
+                    progress_bar.progress(75, text="🧠 Vectorisation n-grammes TF-IDF & inférence du modèle XGBoost...")
+                    proba_malicious = float(model.predict_proba([domain])[0][1]) * 100
+                    time.sleep(0.25)
 
-            progress_bar.progress(95, text="💾 Journalisation de l'audit dans la base SQLite...")
-            database.save_analysis(domain, proba_malicious, db_status, entropy_val)
-            time.sleep(0.15)
+                    if proba_malicious < 35:
+                        status_label, css_class, badge_class, icon, db_status = (
+                            "LÉGITIME / SÛR", "status-safe", "badge-safe", "✅", "Légitime"
+                        )
+                        advice = "Aucune anomalie lexicale majeure détectée et aucun signalement OSINT connu. Structure conforme à un domaine standard."
+                    elif proba_malicious < 70:
+                        status_label, css_class, badge_class, icon, db_status = (
+                            "SUSPECT (À VÉRIFIER)", "status-suspicious", "badge-suspicious", "⚠️", "Suspect"
+                        )
+                        advice = "Domaine absent des listes noires connues, mais présentant des caractéristiques lexicales atypiques. Vérification manuelle recommandée."
+                    else:
+                        status_label, css_class, badge_class, icon, db_status = (
+                            "MALVEILLANT / CRITIQUE", "status-malicious", "badge-malicious", "🚨", "Malveillant"
+                        )
+                        advice = "Forte probabilité de domaine malveillant détectée par analyse lexicale IA (menace potentielle Zero-Day). Blocage recommandé."
 
-            progress_bar.progress(100, text="✅ Analyse terminée !")
-            time.sleep(0.2)
+                progress_bar.progress(95, text="💾 Journalisation de l'audit dans la base SQLite...")
+                database.save_analysis(domain, proba_malicious, db_status, entropy_val)
+                time.sleep(0.15)
 
-        progress_placeholder.empty()
+                progress_bar.progress(100, text="✅ Analyse terminée !")
+                time.sleep(0.2)
 
-        st.markdown(
-            f'<div class="status-card {css_class}">'
-            f'<div style="display:flex; justify-content:space-between; align-items:center;">'
-            f'<span style="font-size:1.3rem; font-weight:700;">{icon} {domain}</span>'
-            f'<span class="badge {badge_class}">{status_label}</span></div>'
-            f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">{advice}</p></div>',
-            unsafe_allow_html=True
+            progress_placeholder.empty()
+
+            st.markdown(
+                f'<div class="status-card {css_class}">'
+                f'<div style="display:flex; justify-content:space-between; align-items:center;">'
+                f'<span style="font-size:1.3rem; font-weight:700;">{icon} {domain}</span>'
+                f'<span class="badge {badge_class}">{status_label}</span></div>'
+                f'<p style="margin-top:0.6rem; margin-bottom:0; font-size:0.95rem;">{advice}</p></div>',
+                unsafe_allow_html=True
+            )
+
+            # --- PANNEAU EXPLICABILITÉ IA (XAI) ---
+            explanations = explain_prediction(domain, feats, proba_malicious, ti_result)
+            xai_items_html = []
+            for item in explanations:
+                if item["level"] == "high":
+                    dot_color, border_c, bg_c = "#EF4444", "rgba(239, 68, 68, 0.35)", "rgba(239, 68, 68, 0.08)"
+                elif item["level"] == "medium":
+                    dot_color, border_c, bg_c = "#F59E0B", "rgba(245, 158, 11, 0.35)", "rgba(245, 158, 11, 0.08)"
+                else:
+                    dot_color, border_c, bg_c = "#10B981", "rgba(16, 185, 129, 0.35)", "rgba(16, 185, 129, 0.08)"
+
+                xai_items_html.append(
+                    f'<div style="background:{bg_c}; border:1px solid {border_c}; border-left:4px solid {dot_color}; '
+                    f'border-radius:8px; padding:0.65rem 0.9rem; margin-bottom:0.5rem;">'
+                    f'<div style="font-weight:700; color:#F9FAFB; font-size:0.9rem;">● {item["title"]}</div>'
+                    f'<div style="color:#CBD5E1; font-size:0.84rem; margin-top:0.15rem;">{item["detail"]}</div>'
+                    f'</div>'
+                )
+
+            st.markdown(
+                f'<div style="background:rgba(9, 22, 46, 0.82); border:1px solid rgba(0, 229, 255, 0.28); '
+                f'border-radius:12px; padding:1rem 1.2rem; margin-bottom:1.1rem; backdrop-filter:blur(10px);">'
+                f'<div style="color:#00E5FF; font-weight:700; font-size:0.95rem; margin-bottom:0.65rem; letter-spacing:0.03em;">'
+                f'🧠 EXPLICABILITÉ IA (XAI) — FACTEURS DÉCLENCHEURS DE LA DÉCISION</div>'
+                f'{"".join(xai_items_html)}'
+                f'</div>',
+                unsafe_allow_html=True
+            )
+
+            col_g1, col_g2 = st.columns(2)
+            with col_g1:
+                st.plotly_chart(create_risk_gauge(round(proba_malicious, 1)), use_container_width=True)
+            with col_g2:
+                st.plotly_chart(create_features_radar(feats), use_container_width=True)
+
+            m1, m2, m3, m4 = st.columns(4)
+            with m1:
+                st.markdown(f'<div class="metric-box"><div class="metric-label">Entropie SLD</div><div class="metric-val">{round(entropy_val, 3)}</div></div>', unsafe_allow_html=True)
+            with m2:
+                st.markdown(f'<div class="metric-box"><div class="metric-label">Longueur Totale</div><div class="metric-val">{int(feats[0])} car.</div></div>', unsafe_allow_html=True)
+            with m3:
+                st.markdown(f'<div class="metric-box"><div class="metric-label">Ratio Chiffres</div><div class="metric-val">{round(feats[4]*100, 1)}%</div></div>', unsafe_allow_html=True)
+            with m4:
+                st.markdown(f'<div class="metric-box"><div class="metric-label">Consonnes Max</div><div class="metric-val">{int(feats[7])}</div></div>', unsafe_allow_html=True)
+
+# ==============================================================================
+# ONGLET 2 : ANALYSE PAR LOT (BATCH CSV / TXT)
+# ==============================================================================
+with tab_batch:
+    st.caption("Importez un fichier `.csv` (colonne `domain` ou `url`) ou `.txt` (un domaine par ligne) pour un audit reproductible en masse.")
+
+    c_up, c_opts = st.columns([3, 1.4])
+    with c_up:
+        uploaded_file = st.file_uploader(
+            "Fichier de domaines à auditer",
+            type=["csv", "txt"],
+            label_visibility="collapsed"
         )
+    with c_opts:
+        use_ti_batch = st.checkbox("Activer Threat Intel (OSINT)", value=True, help="Vérifie URLhaus, Phishark et TweetFeed avant XGBoost")
+        save_batch_db = st.checkbox("Enregistrer dans l'historique", value=True)
 
-        col_g1, col_g2 = st.columns(2)
-        with col_g1:
-            st.plotly_chart(create_risk_gauge(round(proba_malicious, 1)), use_container_width=True)
-        with col_g2:
-            st.plotly_chart(create_features_radar(feats), use_container_width=True)
+    if uploaded_file is not None:
+        raw_candidates = []
+        try:
+            if uploaded_file.name.lower().endswith(".txt"):
+                content = uploaded_file.read().decode("utf-8", errors="ignore")
+                raw_candidates = [line.strip() for line in content.splitlines() if line.strip()]
+            else:
+                df_in = pd.read_csv(uploaded_file)
+                target_col = next(
+                    (c for c in df_in.columns if c.strip().lower() in {"domain", "domaine", "url", "host", "hostname"}),
+                    df_in.columns[0]
+                )
+                raw_candidates = df_in[target_col].dropna().astype(str).tolist()
+        except Exception as e:
+            st.error(f"Erreur de lecture du fichier : {e}")
 
-        m1, m2, m3, m4 = st.columns(4)
-        with m1:
-            st.markdown(f'<div class="metric-box"><div class="metric-label">Entropie SLD</div><div class="metric-val">{round(entropy_val, 3)}</div></div>', unsafe_allow_html=True)
-        with m2:
-            st.markdown(f'<div class="metric-box"><div class="metric-label">Longueur Totale</div><div class="metric-val">{int(feats[0])} car.</div></div>', unsafe_allow_html=True)
-        with m3:
-            st.markdown(f'<div class="metric-box"><div class="metric-label">Ratio Chiffres</div><div class="metric-val">{round(feats[4]*100, 1)}%</div></div>', unsafe_allow_html=True)
-        with m4:
-            st.markdown(f'<div class="metric-box"><div class="metric-label">Consonnes Max</div><div class="metric-val">{int(feats[7])}</div></div>', unsafe_allow_html=True)
+        unique_targets = list(dict.fromkeys(raw_candidates))
+
+        if unique_targets:
+            st.info(f"📋 **{len(unique_targets)}** entrée(s) unique(s) détectée(s) dans `{uploaded_file.name}`.")
+
+            start_batch = st.button("🚀 Lancer l'audit par lot", type="primary", use_container_width=True)
+
+            if start_batch:
+                batch_ui_placeholder = st.empty()
+                with batch_ui_placeholder.container():
+                    col_b_prog, col_b_stop = st.columns([5, 1])
+                    with col_b_prog:
+                        batch_progress = st.progress(0, text="⏳ Démarrage de l'analyse par lot...")
+                    with col_b_stop:
+                        if st.button("⏹️ Arrêter", key="stop_batch_btn", use_container_width=True):
+                            st.stop()
+
+                extractor = LexicalFeatureExtractor()
+                batch_results = []
+                total = len(unique_targets)
+
+                for idx, raw_item in enumerate(unique_targets, start=1):
+                    clean_dom = validate_and_extract_domain(raw_item)
+                    if clean_dom is None:
+                        batch_results.append({
+                            "Entrée": raw_item,
+                            "Domaine": "-",
+                            "Statut": "Invalide",
+                            "Score Risque (%)": 0.0,
+                            "Source Détection": "Validation syntaxique",
+                            "Entropie SLD": 0.0,
+                            "Facteur XAI Principal": "Syntaxe d'URL ou de domaine invalide"
+                        })
+                    else:
+                        feats = extractor.transform([clean_dom])[0]
+                        entropy_val = float(feats[2])
+
+                        ti_res = check_threat_intelligence(clean_dom) if use_ti_batch else {"is_reported": False}
+
+                        if ti_res.get("is_reported"):
+                            score = 100.0
+                            statut = "Malveillant"
+                            source_det = f"Threat Intel ({ti_res.get('source')})"
+                        else:
+                            score = float(model.predict_proba([clean_dom])[0][1]) * 100
+                            source_det = "Modèle XGBoost IA"
+                            if score < 35:
+                                statut = "Légitime"
+                            elif score < 70:
+                                statut = "Suspect"
+                            else:
+                                statut = "Malveillant"
+
+                        xai_list = explain_prediction(clean_dom, feats, score, ti_res)
+                        top_factor = xai_list[0]["title"] if xai_list else "-"
+
+                        if save_batch_db:
+                            database.save_analysis(clean_dom, score, statut, entropy_val)
+
+                        batch_results.append({
+                            "Entrée": raw_item,
+                            "Domaine": clean_dom,
+                            "Statut": statut,
+                            "Score Risque (%)": round(score, 1),
+                            "Source Détection": source_det,
+                            "Entropie SLD": round(entropy_val, 3),
+                            "Facteur XAI Principal": top_factor
+                        })
+
+                    batch_progress.progress(int((idx / total) * 100), text=f"🔍 Analyse en cours : {idx}/{total} ({raw_item})...")
+
+                batch_ui_placeholder.empty()
+
+                if batch_results:
+                    df_batch = pd.DataFrame(batch_results)
+
+                    nb_leg = int((df_batch["Statut"] == "Légitime").sum())
+                    nb_sus = int((df_batch["Statut"] == "Suspect").sum())
+                    nb_mal = int((df_batch["Statut"] == "Malveillant").sum())
+                    nb_inv = int((df_batch["Statut"] == "Invalide").sum())
+
+                    b1, b2, b3, b4 = st.columns(4)
+                    with b1:
+                        st.markdown(f'<div class="metric-box"><div class="metric-label">✅ Légitimes</div><div class="metric-val" style="color:#10B981;">{nb_leg}</div></div>', unsafe_allow_html=True)
+                    with b2:
+                        st.markdown(f'<div class="metric-box"><div class="metric-label">⚠️ Suspects</div><div class="metric-val" style="color:#F59E0B;">{nb_sus}</div></div>', unsafe_allow_html=True)
+                    with b3:
+                        st.markdown(f'<div class="metric-box"><div class="metric-label">🚨 Malveillants</div><div class="metric-val" style="color:#EF4444;">{nb_mal}</div></div>', unsafe_allow_html=True)
+                    with b4:
+                        st.markdown(f'<div class="metric-box"><div class="metric-label">⛔ Invalides</div><div class="metric-val" style="color:#F97316;">{nb_inv}</div></div>', unsafe_allow_html=True)
+
+                    st.markdown("<br>", unsafe_allow_html=True)
+
+                    batch_rows_html = []
+                    for _, r in df_batch.iterrows():
+                        statut = r["Statut"]
+                        if statut == "Légitime":
+                            row_color = "#2DD4BF"
+                        elif statut == "Suspect":
+                            row_color = "#FBBF24"
+                        elif statut == "Malveillant":
+                            row_color = "#FB7185"
+                        else:
+                            row_color = "#FB923C"
+
+                        batch_rows_html.append(
+                            f'<tr style="color:{row_color}; font-weight:600;">'
+                            f'<td>{r["Entrée"]}</td>'
+                            f'<td>{r["Domaine"]}</td>'
+                            f'<td>{statut}</td>'
+                            f'<td style="text-align:right;">{r["Score Risque (%)"]:.1f} %</td>'
+                            f'<td>{r["Source Détection"]}</td>'
+                            f'<td style="text-align:right;">{r["Entropie SLD"]:.3f}</td>'
+                            f'<td>{r["Facteur XAI Principal"]}</td>'
+                            f'</tr>'
+                        )
+
+                    batch_table_html = f"""
+                    <div style="width:100%; max-height:360px; overflow-y:auto; border:1px solid rgba(0,229,255,0.32); border-radius:12px; background:rgba(7,19,41,0.84); backdrop-filter:blur(10px); box-shadow:0 4px 20px rgba(0,229,255,0.08); margin-bottom:1rem;">
+                        <table class="cyber-batch-table" style="width:100%; border-collapse:collapse; font-family:sans-serif; font-size:0.86rem; margin:0;">
+                            <thead>
+                                <tr style="background:linear-gradient(90deg, #0B2145 0%, #0F2D5C 100%); color:#7DD3FC; text-align:left; position:sticky; top:0; z-index:2;">
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35);">Entrée</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35);">Domaine</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35); white-space:nowrap;">Statut</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35); text-align:right; white-space:nowrap;">Score Risque (%)</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35); white-space:nowrap;">Source Détection</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35); text-align:right; white-space:nowrap;">Entropie SLD</th>
+                                    <th style="padding:12px 12px; border-bottom:1px solid rgba(0,229,255,0.35);">Facteur XAI Principal</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {''.join(batch_rows_html)}
+                            </tbody>
+                        </table>
+                    </div>
+                    <style>
+                        .cyber-batch-table tbody tr td {{
+                            padding: 10px 12px;
+                            border-bottom: 1px solid rgba(0, 229, 255, 0.12);
+                        }}
+                        .cyber-batch-table tbody tr:hover {{
+                            background-color: rgba(0, 229, 255, 0.08);
+                        }}
+                    </style>
+                    """
+                    st.markdown(batch_table_html, unsafe_allow_html=True)
+
+                    st.download_button(
+                        label="📥 Télécharger le rapport d'audit (CSV)",
+                        data=df_batch.to_csv(index=False).encode("utf-8"),
+                        file_name="domainshield_batch_audit.csv",
+                        mime="text/csv",
+                        type="primary"
+                    )
 
 # --- SECTION HISTORIQUE, DIAGRAMME & ÉDITION ---
 st.markdown("---")
@@ -485,12 +718,10 @@ if rows:
     with c_table:
         st.markdown('<div id="history-table-zone"></div>', unsafe_allow_html=True)
 
-        # Notification discrète après suppression réussie
         if st.session_state.delete_msg:
             st.toast(st.session_state.delete_msg, icon="✅")
             st.session_state.delete_msg = ""
 
-        # Barre supérieure discrète avec export CSV et icône stylo flottante à droite
         h_left, h_csv, h_right = st.columns([8.5, 1.3, 1])
         with h_left:
             st.caption("Journal des analyses récentes")
@@ -512,7 +743,6 @@ if rows:
                 st.session_state.select_all_rows = False
                 st.rerun()
 
-        # MODE ÉDITION : MÊME TABLEAU BLEU NUIT + CASES À COCHER HARMONISÉES
         if st.session_state.edit_history:
             col_sel_all, col_del_sel = st.columns([2, 2])
             with col_sel_all:
@@ -527,7 +757,6 @@ if rows:
                         st.session_state[f"del_chk_{row_id}"] = select_all
                     st.rerun()
 
-            # En-tête bleu nuit identique au mode lecture
             st.markdown(
                 """
                 <div style="width:100%; border:1px solid rgba(0,229,255,0.32); border-bottom:none; border-radius:12px 12px 0 0; background:linear-gradient(90deg, #0B2145 0%, #0F2D5C 100%); padding:11px 14px; display:flex; align-items:center; color:#7DD3FC; font-family:sans-serif; font-size:0.88rem; font-weight:700;">
@@ -601,7 +830,6 @@ if rows:
                     )
                     st.rerun()
 
-        # MODE LECTURE : TABLEAU HTML BLEU NUIT ÉPURÉ
         else:
             df_display = df_hist[["Date", "Domaine", "Statut", "Score Risque (%)", "Entropie SLD"]].copy()
 

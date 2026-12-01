@@ -26,7 +26,7 @@ def shannon_entropy(s: str) -> float:
     return -sum((c / length) * math.log2(c / length) for c in counts.values())
 
 def max_consecutive_consonants(s: str) -> int:
-    consonants = set("bcdfghjklmnpqrstvwxyz")
+    consonants = set("bcdfghjklmnpqrstvwxz")
     max_c, curr_c = 0, 0
     for char in s.lower():
         if char in consonants:
@@ -42,7 +42,7 @@ class LexicalFeatureExtractor(BaseEstimator, TransformerMixin):
 
     def transform(self, X):
         features = []
-        vowels = set("aeiou")
+        vowels = set("aeiouy")
         digits = set("0123456789")
         for domain in X:
             d = str(domain).lower().strip()
